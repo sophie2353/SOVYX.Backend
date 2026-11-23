@@ -2,15 +2,10 @@
 const express = require('express');
 const router = express.Router();
 const crypto = require('crypto');
-const Client = require('../models/clients'); // Modelo de clientes
+const Client = require('../models/clients');
 
-// Clave secreta IPN almacenada de forma segura en variables de entorno
 const IPN_SECRET = process.env.NOW_IPN_SECRET || '';
 
-/**
- * Función auxiliar para ordenar objetos alfabéticamente 
- * (Requisito estricto de NOWPayments para validar la firma HMAC-SHA512)
- */
 function sortObject(obj) {
   return Object.keys(obj)
     .sort()
@@ -23,7 +18,7 @@ function sortObject(obj) {
 }
 
 /**
- * Endpoint POST para recibir el Webhook IPN de NOWPayments
+ * 1. POST: Recibe el Webhook IPN de NOWPayments, valida firma y activa al cliente
  */
 router.post('/', async (req, res) => {
   try {
@@ -35,7 +30,6 @@ router.post('/', async (req, res) => {
       return res.status(400).json({ success: false, error: 'Firma IPN faltante' });
     }
 
-    // Validación de seguridad por firma HMAC si el secreto está configurado
     if (IPN_SECRET) {
       const sortedPayload = sortObject(paymentData);
       const hmac = crypto.createHmac('sha512', IPN_SECRET);
@@ -43,40 +37,76 @@ router.post('/', async (req, res) => {
       const calculatedSig = hmac.digest('hex');
 
       if (calculatedSig !== sigHeader) {
-        console.error('❌ [IPN ERROR] La firma criptográfica no coincide. Posibleplantilla maliciosa.');
+        console.error('❌ [IPN ERROR] Firma criptográfica inválida.');
         return res.status(401).json({ success: false, error: 'Firma IPN inválida' });
       }
     }
 
-    const { payment_status, order_id, payment_id, customer_email } = paymentData;
+    const {
+      payment_status,
+      order_id,
+      payment_id,
+      customer_email,
+      price_amount,
+      pay_currency
+    } = paymentData;
+
     console.log(`🔔 [IPN RECIBIDO] ID Pago: ${payment_id} | Estado: ${payment_status} | Order/Client: ${order_id}`);
 
-    // Estados exitosos en NOWPayments: 'finished' o 'confirmed'
     if (['finished', 'confirmed'].includes(payment_status)) {
-      // Identificar al cliente por su clientId (order_id) o email y actualizar su estatus a ACTIVE
-      const query = order_id ? { clientId: order_id } : { 'meta.email': customer_email };
-      
+      const resolvedClientId = order_id || `CLIENT-${payment_id || Date.now()}`;
+      const query = order_id ? { clientId: order_id } : { 'meta.email': customer_email || resolvedClientId };
+
       const updatedClient = await Client.findOneAndUpdate(
         query,
-        { 
-          $set: { 
-            'meta.status': 'ACTIVE', 
-            'meta.configuredAt': new Date() 
-          } 
+        {
+          $setOnInsert: { clientId: resolvedClientId },
+          $set: {
+            'meta.status': 'ACTIVE',
+            'meta.configuredAt': new Date(),
+            'meta.lastPaymentId': String(payment_id || Date.now()),
+            'meta.lastPaymentAmount': price_amount || 50000,
+            'meta.lastPaymentCurrency': (pay_currency || 'USDC').toUpperCase(),
+            'meta.email': customer_email || undefined
+          }
         },
-        { new: true }
+        { new: true, upsert: true }
       );
 
-      if (updatedClient) {
-        console.log(`✅ [IPN] Cliente ${updatedClient.clientId} actualizado a ACTIVE exitosamente.`);
-      } else {
-        console.warn(`⚠️ [IPN] Pago confirmado pero no se encontró el cliente en BD con ID: ${order_id}`);
-      }
+      console.log(`✅ [IPN] Cliente ${updatedClient.clientId} activado y pago guardado en MongoDB.`);
     }
 
     return res.status(200).json({ success: true, message: 'IPN procesado correctamente' });
   } catch (err) {
     console.error('💥 [IPN CRITICAL ERROR]:', err.message);
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+/**
+ * 2. GET: Devuelve los pagos confirmados en MongoDB para el Panel Admin (admin.js)
+ */
+router.get('/admin/payments', async (req, res) => {
+  try {
+    const activeClients = await Client.find({ 'meta.status': 'ACTIVE' })
+      .sort({ 'meta.configuredAt': -1 })
+      .limit(30)
+      .lean();
+
+    const payments = activeClients.map((c) => ({
+      id: `PAY-${c.meta?.lastPaymentId || c._id}`,
+      clientId: c.clientId || 'CLIENT-V4',
+      amount: `$${Number(c.meta?.lastPaymentAmount || 50000).toLocaleString('en-US')} USDC`,
+      network: c.meta?.lastPaymentCurrency || 'NOWPayments',
+      status: 'CONFIRMADO',
+      timestamp: c.meta?.configuredAt
+        ? new Date(c.meta.configuredAt).toLocaleString('es-VE')
+        : 'Confirmado'
+    }));
+
+    return res.status(200).json({ success: true, payments });
+  } catch (err) {
+    console.error('💥 [ADMIN PAYMENTS ERROR]:', err.message);
     return res.status(500).json({ success: false, error: err.message });
   }
 });
