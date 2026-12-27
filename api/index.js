@@ -43,6 +43,18 @@ function safeUse(pathOrMiddleware, possibleMiddleware) {
   }
 }
 
+// HELPER: Intenta cargar el primer módulo disponible sin que el error bloquee el fallback
+function tryRequireFirst(paths) {
+  let lastError;
+  for (const modPath of paths) {
+    try {
+      return require(modPath);
+    } catch (e) {
+      lastError = e;
+    }
+  }
+  throw lastError;
+}
 
 // ============================================
 // CONFIGURACIÓN DE CIBERSEGURIDAD
@@ -58,7 +70,7 @@ app.use(helmet({
   hidePoweredBy: true
 }));
 
-// 2. Control de acceso por origen estricto
+// 2. Control de acceso por origen estricto (+ headers custom para LinkedIn multi-cliente)
 app.use(cors({
   origin: [
     'https://sodie.app',          // El dominio de tu web / frontend
@@ -66,15 +78,22 @@ app.use(cors({
     'https://api.sodie.app'       // El dominio de la API
   ],
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With']
+  allowedHeaders: [
+    'Content-Type',
+    'Authorization',
+    'X-Requested-With',
+    'X-LinkedIn-Token',
+    'X-LinkedIn-Account-Id'
+  ]
 }));
 
 // 3. Límite de velocidad anti-bots y fuerza bruta
 const limiter = rateLimit({
-    windowMs: 15 * 60 * 1000,
-    max: 100
+  windowMs: 15 * 60 * 1000,
+  max: 100
 });
 app.use('/api/', limiter);
+
 // ============================================
 // 1. MIDDLEWARES PRINCIPALES Y RECURSOS ESTÁTICOS
 // ============================================
@@ -96,8 +115,9 @@ app.use((req, res, next) => {
   next();
 });
 
-// Se lo aplicas a TODAS tus rutas de una sola vez con una sola línea:
-app.use(translatorMiddleware); 
+// Middleware traductor global
+app.use(translatorMiddleware);
+
 // ============================================
 // 2. CONEXIÓN A BASE DE DATOS (MongoDB)
 // ============================================
@@ -117,7 +137,7 @@ if (MONGO_URI) {
 }
 
 // ============================================
-// 3. RUTAS Y MÓDULOS DEL SISTEMA (ORGANIZADOS)
+// 3. RUTAS Y MÓDULOS DEL SISTEMA (V4)
 // ============================================
 
 // --- CONFIGURACIÓN & AUTENTICACIÓN ADMIN ---
@@ -150,7 +170,6 @@ app.post('/api/v1/auth/biometrics/register', (req, res) => {
 });
 
 // --- 1. WEBHOOKS & FIRMA DE CONTRATOS (/api/webhook, /api/v1/webhook) ---
-// Incluye: /api/webhook/contrato-waitlist-firmado, /api/webhook/contrato-firmado
 try {
   const webhookRoutes = require('../routes/webhook');
   safeUse(['/api/webhook', '/api/v1/webhook'], webhookRoutes);
@@ -158,17 +177,18 @@ try {
   console.warn('⚠️ [WEBHOOK ROUTES] No se pudo cargar webhook.js:', e.message);
 }
 
-// --- 2. FACEBOOK & META ROUTES (/api/facebook, /api/v1/facebook) ---
-// Incluye: /api/facebook/activar-campana, /configurar, /crear-borrador, etc.
-// try {
- // const facebookRoutes = require('../routes/facebookRoutes');
-  // safeUse(['/api/facebook', '/api/v1/facebook', '/facebook'], facebookRoutes);
-// } catch (e) {
-//  console.warn('⚠️ [FB ROUTES] No se pudo cargar facebookRoutes.js:', e.message);
- //}
+// --- 2. APOLLO + LINKEDIN ADS ROUTES V4 (Reemplaza facebookRoutes) ---
+// Incluye: POST /borrador/v4, GET /estado/:campaignId, GET /metricas/:campaignId, GET /cliente/:clientId
+// Mismo patrón de montaje que Meta: /api/linkedin, /api/v1/linkedin, /linkedin
+try {
+  const linkedlnRoutes = require('../routes/linkedlnRoutes');
+  safeUse(['/api/linkedin', '/api/v1/linkedin', '/linkedin'], linkedlnRoutes);
+  console.log('🟢 [LINKEDIN V4] linkedlnRoutes.js montado correctamente.');
+} catch (e) {
+  console.warn('⚠️ [LINKEDIN V4] No se pudo cargar linkedlnRoutes.js:', e.message);
+}
 
 // --- 3. WAITLIST / V4 ROUTES (/api/waitlist, /api/v1/waitlist, /api/v1/registro) ---
-// Incluye: /api/waitlist/confirm-waitlist, /api/v1/registro
 try {
   const waitlistRoutes = require('../routes/waitlist');
   safeUse(['/api/waitlist', '/api/v1/waitlist', '/api/v1/registro', '/api/lista-espera', '/waitlist'], waitlistRoutes);
@@ -178,7 +198,7 @@ try {
 
 // --- 4. CHAT IA2 & NÚCLEO IA2 ---
 try {
-  const ia2Module = require('../modules/ia2-conversar') || require('../routes/ia2Routes');
+  const ia2Module = tryRequireFirst(['../modules/ia2-conversar', '../routes/ia2Routes']);
   safeUse(['/api/ia2', '/api/v1/ia2', '/api/v1/chat', '/api/chat'], ia2Module);
 } catch (e) {
   app.post(['/api/v1/chat/message', '/api/chat', '/api/ia2/conversar'], (req, res) => {
@@ -188,7 +208,7 @@ try {
 
 // --- 5. MÓDULO IA3 ANALYZER ---
 try {
-  const ia3AnalyzerModule = require('../modules/ia3-analyzer') || require('../routes/ia3Routes');
+  const ia3AnalyzerModule = tryRequireFirst(['../modules/ia3-analyzer', '../routes/ia3Routes']);
   safeUse(['/api/ia3', '/api/v1/ia3'], ia3AnalyzerModule);
 } catch (e) {
   app.all(['/api/ia3*', '/api/v1/ia3*'], (req, res) => res.json({ success: true, message: 'IA3 Activo' }));
@@ -202,7 +222,7 @@ try {
   console.warn('⚠️ [CLIENT ID] clientIDRoutes.js no cargado:', e.message);
 }
 
-// --- 7. UPLOAD & MEDIA ROUTES V3.5 ---
+// --- 7. UPLOAD & MEDIA ROUTES ---
 try {
   const uploadRoutes = require('../routes/uploadRoutes');
   safeUse(['/api/v1/media', '/api/media', '/media'], uploadRoutes);
@@ -211,7 +231,6 @@ try {
 }
 
 // --- 8. WEBHOOK CLIENT & PUSH NOTIFICATIONS (/api/webhook-client) ---
-// Incluye: /api/webhook-client/vapid-public-key, /save-subscription, /timer/push-72h, /timer/push-day7
 try {
   const webhookClientRoutes = require('../routes/webhook-client');
   safeUse('/api/webhook-client', webhookClientRoutes);
@@ -228,7 +247,6 @@ try {
 }
 
 // --- 10. CLIENT ROUTES (/api/client) ---
-// Incluye: /api/client/register
 try {
   const clientRoutes = require('../routes/clientRoutes');
   safeUse('/api/client', clientRoutes);
@@ -267,37 +285,31 @@ app.get('/api/clientes/disponibles', async (req, res) => {
     totalSlots: maxSovyxSlots,
     ocupados: 0,
     disponibles: maxSovyxSlots,
-    mensaje: "Slots disponibles",
+    mensaje: 'Slots disponibles',
     precio: { reserva: 25000, moneda: 'USD' }
   });
 });
 
-// --- 15 ------//
-const timeDashboardRoutes = require('../routes/timeDashboardRoutes');
-app.use('/api/v1/timer', timeDashboardRoutes);
-
-// ----- 16 ----- //
-const cronRoutes = require('../routes/cronRoutes');
-app.use(cronRoutes);
-
-// --- 17. TEST ROUTE (Ruta del Test E2E) ---
+// --- 15. TIMER DASHBOARD ROUTES ---
 try {
-  const testRoutes = require('./test-final'); // o test-final según tengas nombrado tu archivo
-  safeUse('/api/admin', testRoutes);
+  const timeDashboardRoutes = require('../routes/timeDashboardRoutes');
+  safeUse('/api/v1/timer', timeDashboardRoutes);
 } catch (e) {
-  console.warn('⚠️ [TEST ROUTES] No se pudo cargar la ruta de test:', e.message);
+  console.warn('⚠️ [TIMER ROUTES] No se pudo cargar timeDashboardRoutes.js:', e.message);
 }
 
-// TEST AUDIENCIA #18 // 
+// --- 16. CRON ROUTES ---
+try {
+  const cronRoutes = require('../routes/cronRoutes');
+  safeUse(cronRoutes);
+} catch (e) {
+  console.warn('⚠️ [CRON ROUTES] No se pudo cargar cronRoutes.js:', e.message);
+}
 
-// Ruta temporal para ejecutar el test desde el navegador
-app.get('/api/run-test', (req, res) => {
-  require('../routes/crearTestSandbox.js');
-  res.send('Test Sandbox disparado. Revisa tus logs.');
-});
-
-app.get('/api/health', (req, res) => res.json({ 
-  status: '🟢 SODIE OPERATIONAL', 
+// --- HEALTHCHECK ---
+app.get('/api/health', (req, res) => res.json({
+  status: '🟢 SODIE OPERATIONAL',
+  version: '4.0.0',
   mode: process.env.NODE_ENV || 'production',
   timestamp: new Date().toISOString()
 }));
@@ -310,7 +322,7 @@ app.get('/', (req, res) => {
   const indexPath = path.join(__dirname, '../public/index.html');
   res.sendFile(indexPath, (err) => {
     if (err) {
-      res.status(200).json({ status: 'online', system: 'SODIE Core AI Engine', version: '3.5.0' });
+      res.status(200).json({ status: 'online', system: 'SODIE Core AI Engine', version: '4.0.0' });
     }
   });
 });
@@ -328,7 +340,7 @@ app.use((err, req, res, next) => {
 const PORT = process.env.PORT || config.port || 10000;
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`🚀 SODIE OS v3.5.0 - OPERATIVO EN PUERTO ${PORT}`);
+  console.log(`🚀 SODIE OS v4.0.0 - OPERATIVO EN PUERTO ${PORT}`);
 });
 
 module.exports = app;
