@@ -4,7 +4,7 @@
 const mongoose = require('mongoose');
 const webpush = require('web-push');
 const campaignStorage = require('./campaignStorageService');
-const { getSegmentStatus } = require('../Services/linkedinService');
+const { getSegmentStatus } = require('../services/linkedinService');
 
 let vapidConfigured = false;
 function ensureVapid() {
