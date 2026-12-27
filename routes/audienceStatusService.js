@@ -1,99 +1,130 @@
 /**
- * SODIE - Radar de Verificación de Audiencias (Cada 4 Horas)
+ * SODIE V4 - Radar de Verificación de Audiencias LinkedIn (Cada 4 Horas)
  */
-const campaignStorage = require('./campaignStorageService');
+const mongoose = require('mongoose');
 const webpush = require('web-push');
+const campaignStorage = require('./campaignStorageService');
+const { getSegmentStatus } = require('../Services/linkedinService');
 
-const GRAPH_VERSION = 'v26.0';
-const GRAPH_BASE_URL = `https://graph.facebook.com/${GRAPH_VERSION}`;
+let vapidConfigured = false;
+function ensureVapid() {
+  if (vapidConfigured) return true;
+  if (!process.env.VAPID_PUBLIC_KEY || !process.env.VAPID_PRIVATE_KEY) {
+    console.warn('⚠️ [Radar 4H] Faltan VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY. Se omite el envío Push.');
+    return false;
+  }
+  webpush.setVapidDetails(
+    process.env.VAPID_SUBJECT || 'mailto:soporte@sodie.app',
+    process.env.VAPID_PUBLIC_KEY,
+    process.env.VAPID_PRIVATE_KEY
+  );
+  vapidConfigured = true;
+  return true;
+}
+
+const READY_STATUSES = new Set(['READY', 'ACTIVE']);
+const FAILED_STATUSES = new Set(['FAILED', 'ERROR', 'INVALID', 'CANCELLED', 'ARCHIVED']);
 
 const audienceStatusService = {
-  
   async ejecutarChequeo() {
-    console.log('⏰ [Radar 4H] Solicitando campañas inactivas a campaignStorage...');
+    console.log('⏰ [Radar 4H V4] Solicitando campañas pendientes a campaignStorage...');
 
     try {
       const pendientes = await campaignStorage.obtenerCampanasInactivas();
 
       if (!pendientes || pendientes.length === 0) {
-        console.log('💤 [Radar 4H] Cero campañas inactivas. No se realizarán llamadas a Meta API.');
+        console.log('💤 [Radar 4H V4] Cero audiencias pendientes. No se consulta LinkedIn API.');
         return;
       }
 
-      console.log(`📌 [Radar 4H] Procesando ${pendientes.length} campaña(s) inactiva(s)...`);
-      const adminToken = process.env.ADMIN_TOKEN || process.env.META_ACCESS_TOKEN;
+      console.log(`📌 [Radar 4H V4] Procesando ${pendientes.length} audiencia(s) pendiente(s)...`);
 
-      for (const item of pendientes) {
-        const { clientId, campaignIdPendiente, customAudiencesPendientes, tokenUsado } = item;
-        const activeToken = tokenUsado || adminToken;
+      for (let i = 0; i < pendientes.length; i++) {
+        const item = pendientes[i];
+        const {
+          clientId,
+          campaignIdPendiente,
+          customAudiencesPendientes,
+          tokenUsado,
+          linkedin
+        } = item;
 
-        if (!customAudiencesPendientes || customAudiencesPendientes.length === 0) continue;
-
-        // ⚡ ENCAPSULAMOS EN TRY-CATCH INTERNO: Si falla 1 cliente, el bucle sigue con los demás
-        try {
-          const targetAudienceId = customAudiencesPendientes[0].id;
-
-          // 🚨 CONSULTA EXTENDIDA: Incluye operation_status y objeto delivery_status completo
-const url = `${GRAPH_BASE_URL}/${targetAudienceId}?fields=name,delivery_status,operation_status,approximate_count_lower_bound,approximate_count_upper_bound&access_token=${activeToken}`;
-
-const res = await fetch(url);
-const data = await res.json();
-
-if (data.error) {
-  console.error(`⚠️ Error Meta Graph API (${clientId}):`, JSON.stringify(data.error, null, 2));
-} else {
-  const alcanceAprox = data.approximate_count_upper_bound || 0;
-  const isReady = data.delivery_status && data.delivery_status.code === 200;
-
-  // LOG DETALLADO DE DIAGNÓSTICO
-  console.log(`🔍 [DIAGNÓSTICO COMPLETO - ${clientId}]`);
-  console.log(`   └─ Delivery Status:`, JSON.stringify(data.delivery_status));
-  console.log(`   └─ Operation Status:`, JSON.stringify(data.operation_status));
-  console.log(`   └─ Alcance Est.: ${alcanceAprox} usuarios`);
-
-  if (isReady || alcanceAprox > 1000) {
-    await this.enviarNotificacionPush({
-      clientId,
-      campaignId: campaignIdPendiente,
-      alcance: alcanceAprox > 0 ? alcanceAprox : 'Generando...'
-    });
-    await campaignStorage.marcarComoIndexada(clientId, campaignIdPendiente);
-  } else {
-    // Si sigue en revisión, guardamos o imprimimos la razón que da Meta
-    const razonMeta = data.delivery_status?.description || 'En proceso de igualación de datos';
-    console.log(`⏳ [Radar 4H] Estado: "${razonMeta}". Reintento en el próximo ciclo.`);
-  }
-}
-        } catch (innerError) {
-          console.error(`💥 Error de red procesando al cliente ${clientId}:`, innerError.message);
+        const targetSegmentId = linkedin?.segmentId || customAudiencesPendientes?.[0]?.id;
+        if (!targetSegmentId) {
+          console.warn(`⚠️ [Radar 4H V4] Cliente ${clientId} sin segmentId registrado.`);
+          continue;
         }
 
-        // =====================================================================
-        // ⚡ THROTTLING (EL FRENO DE MANO) - AHORA SÍ DENTRO DEL BUCLE FOR
-        // =====================================================================
-        // Si hay más campañas en la lista, obligamos al servidor a esperar 
-        // 30 segundos exactos antes de consultar al siguiente cliente.
-        console.log(`⏳ [Radar Throttling] Pausando 30 segundos antes de consultar la siguiente campaña...`);
-        await new Promise(resolve => setTimeout(resolve, 30000));
-        
-      } // <-- AQUÍ CIERRA EL BUCLE FOR (Después de la pausa)
+        try {
+          const creds = {
+            accessToken: tokenUsado || process.env.LINKEDIN_ACCESS_TOKEN,
+            adAccountId: linkedin?.adAccountId || process.env.LINKEDIN_AD_ACCOUNT_ID
+          };
 
+          const seg = await getSegmentStatus(targetSegmentId, creds);
+          const status = String(seg.status || 'UNKNOWN').toUpperCase();
+          const matchedCount = Number(seg.matchedCount || 0);
+
+          console.log(`🔍 [DIAGNÓSTICO LINKEDIN - ${clientId}]`);
+          console.log(`   └─ Segment ID: ${targetSegmentId}`);
+          console.log(`   └─ Status: ${status}`);
+          console.log(`   └─ Matched Count: ${matchedCount} perfiles`);
+
+          if (READY_STATUSES.has(status) || (matchedCount >= 300 && !FAILED_STATUSES.has(status) && status !== 'BUILDING')) {
+            await this.enviarNotificacionPush({
+              clientId,
+              campaignId: campaignIdPendiente,
+              alcance: matchedCount > 0 ? matchedCount : '300+'
+            });
+            await campaignStorage.marcarComoIndexada(clientId, campaignIdPendiente, matchedCount);
+          } else if (FAILED_STATUSES.has(status)) {
+            console.error(`🛑 [Radar 4H V4] Audiencia ${targetSegmentId} falló (${status}). Se saca del radar.`);
+            await campaignStorage.marcarComoFallida(clientId, campaignIdPendiente, status);
+          } else {
+            console.log(`⏳ [Radar 4H V4] Estado actual: "${status}". Reintento en el próximo ciclo.`);
+          }
+        } catch (innerError) {
+          console.error(`💥 Error consultando LinkedIn para ${clientId}:`, innerError.message);
+        }
+
+        // Throttling: pausa 30s SOLO si todavía queda otra campaña por consultar
+        if (i < pendientes.length - 1) {
+          console.log('⏳ [Radar Throttling] Pausando 30 segundos antes de la siguiente consulta...');
+          await new Promise((resolve) => setTimeout(resolve, 30000));
+        }
+      }
     } catch (err) {
-      console.error('💥 Error crítico en el radar de 4 horas:', err.message);
+      console.error('💥 Error crítico en el radar V4 de 4 horas:', err.message);
     }
   },
 
   async enviarNotificacionPush({ clientId, campaignId, alcance }) {
-    console.log(`🔔 [PUSH DISPARADA] Cliente: ${clientId} | Campaña: ${campaignId} | Alcance indexado: ${alcance}`);
-    
+    console.log(`🔔 [PUSH] Cliente: ${clientId} | Campaña: ${campaignId} | Matches LinkedIn: ${alcance}`);
+
+    if (!ensureVapid()) return;
+
+    // Ajusta 'Suscripcion' si tu webhook-client.js guarda las suscripciones bajo otro nombre de modelo
+    const SuscripcionModel = mongoose.models.Suscripcion;
+    if (!SuscripcionModel) {
+      console.warn('⚠️ [PUSH] Modelo Suscripcion no registrado todavía en Mongoose. Revisa webhook-client.js.');
+      return;
+    }
+
+    const userSub = await SuscripcionModel.findOne({ clientId });
+    if (!userSub || !userSub.subscription) {
+      console.warn(`⚠️ [PUSH] Sin suscripción activa para ${clientId}.`);
+      return;
+    }
+
     const payload = JSON.stringify({
-      title: '🚀 ¡Audiencia SODIE Lista!',
-      body: `La audiencia de tu campaña [${clientId}] ha sido indexada con éxito por Meta (${alcance} usuarios). Ya puedes activarla.`,
+      title: '🚀 ¡Audiencia SODIE V4 Lista!',
+      body: `LinkedIn indexó tu audiencia [${clientId}] (${alcance} perfiles B2B). Ya puedes activar tu campaña.`,
       icon: '/assets/icon-sodie.png',
       data: { clientId, campaignId }
     });
 
-    // Enviar por VAPID webpush...
+    await webpush.sendNotification(userSub.subscription, payload);
+    console.log(`✅ [PUSH ENVIADA] Notificación entregada a ${clientId}.`);
   }
 };
 
