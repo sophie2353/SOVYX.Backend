@@ -1,338 +1,10 @@
-// services/linkedinService.js
-const LINKEDIN_BASE_URL = 'https://api.linkedin.com/rest';
+// routes/linkedlnRoutes.js
+const express = require('express');
+const router = express.Router();
+const mongoose = require('mongoose');
 
-// Helpers para aceptar tanto "12345" como "urn:li:sponsoredAccount:12345"
-function extractNumericId(urnOrId) {
-  if (!urnOrId) return '';
-  const parts = String(urnOrId).split(':');
-  return parts[parts.length - 1];
-}
-
-function toSponsoredAccountUrn(urnOrId) {
-  const id = extractNumericId(urnOrId);
-  return `urn:li:sponsoredAccount:${id}`;
-}
-
-function resolveCreds(creds = {}) {
-  const accessToken = creds.accessToken || process.env.LINKEDIN_ACCESS_TOKEN;
-  const adAccountId = extractNumericId(creds.adAccountId || process.env.LINKEDIN_AD_ACCOUNT_ID);
-  const organizationUrn = creds.organizationUrn || process.env.LINKEDIN_ORGANIZATION_URN;
-  const apiVersion = creds.apiVersion || process.env.LINKEDIN_API_VERSION || '202611';
-
-  if (!accessToken) throw new Error('Falta LINKEDIN_ACCESS_TOKEN.');
-  if (!adAccountId) throw new Error('Falta LINKEDIN_AD_ACCOUNT_ID.');
-
-  return {
-    accessToken,
-    adAccountId,
-    adAccountUrn: toSponsoredAccountUrn(adAccountId),
-    organizationUrn,
-    apiVersion
-  };
-}
-
-/**
- * Cliente HTTP unificado para LinkedIn REST API.
- * Lee el texto primero para no tronar en respuestas 201 sin body (común en LinkedIn).
- */
-async function linkedinRequest(url, { method = 'GET', body, token, apiVersion, extraHeaders = {} }) {
-  const headers = {
-    'Authorization': `Bearer ${token}`,
-    'LinkedIn-Version': apiVersion,
-    'X-Restli-Protocol-Version': '2.0.0',
-    'Content-Type': 'application/json',
-    ...extraHeaders
-  };
-
-  const res = await fetch(url, {
-    method,
-    headers,
-    body: body ? JSON.stringify(body) : undefined
-  });
-
-  const rawText = await res.text();
-  if (!res.ok) {
-    throw new Error(`Error LinkedIn ${method} ${url} (${res.status}): ${rawText}`);
-  }
-
-  let data = null;
-  if (rawText) {
-    try {
-      data = JSON.parse(rawText);
-    } catch {
-      data = { raw: rawText };
-    }
-  }
-
-  return {
-    status: res.status,
-    restliId: res.headers.get('x-restli-id'),
-    data
-  };
-}
-
-/**
- * 1. Crea el segmento vacío (Matched Audience / DMP Segment).
- */
-async function createMatchedAudience({ name, description = 'SODIE V4 High-Ticket Audience' }, creds = {}) {
-  const { accessToken, adAccountUrn, apiVersion } = resolveCreds(creds);
-
-  const payload = {
-    account: adAccountUrn,
-    name,
-    description,
-    type: 'USER',
-    sourcePlatform: 'LIST_UPLOAD'
-  };
-
-  const result = await linkedinRequest(`${LINKEDIN_BASE_URL}/dmpSegments`, {
-    method: 'POST',
-    body: payload,
-    token: accessToken,
-    apiVersion
-  });
-
-  const segmentId = result.restliId || (result.data && result.data.id);
-  if (!segmentId) {
-    throw new Error('LinkedIn creó el segmento pero no devolvió segmentId en x-restli-id ni en body.');
-  }
-
-  const segmentUrn = `urn:li:dmpSegment:${extractNumericId(segmentId)}`;
-  console.log(`✅ Audiencia DMP creada en LinkedIn: ${segmentUrn}`);
-  return { segmentId: String(extractNumericId(segmentId)), segmentUrn };
-}
-
-/**
- * 2. Empuja los correos hasheados (SHA256) al segmento en lotes.
- */
-async function uploadHashedEmails({ segmentId, hashedLeads, batchSize = 500 }, creds = {}) {
-  const { accessToken, apiVersion } = resolveCreds(creds);
-  const cleanSegmentId = extractNumericId(segmentId);
-
-  if (!hashedLeads || hashedLeads.length === 0) {
-    throw new Error('No hay correos hasheados válidos para subir a LinkedIn.');
-  }
-
-  let totalSent = 0;
-
-  for (let i = 0; i < hashedLeads.length; i += batchSize) {
-    const chunk = hashedLeads.slice(i, i + batchSize);
-    const elements = chunk.map((item) => ({
-      action: 'ADD',
-      userIds: [
-        {
-          idType: 'SHA256_EMAIL',
-          idValue: item.emailHash
-        }
-      ],
-      ...(item.firstName ? { firstName: item.firstName } : {}),
-      ...(item.lastName ? { lastName: item.lastName } : {}),
-      ...(item.company ? { company: item.company } : {}),
-      ...(item.country ? { country: item.country } : {})
-    }));
-
-    await linkedinRequest(`${LINKEDIN_BASE_URL}/dmpSegments/${cleanSegmentId}/users`, {
-      method: 'POST',
-      body: { elements },
-      token: accessToken,
-      apiVersion,
-      extraHeaders: { 'X-RestLi-Method': 'BATCH_CREATE' }
-    });
-
-    totalSent += chunk.length;
-  }
-
-  console.log(`🚀 ${totalSent} perfiles SHA256 enviados al segmento ${cleanSegmentId} (Estado: BUILDING).`);
-  return { segmentId: cleanSegmentId, totalSent, audienceStatus: 'BUILDING' };
-}
-
-/**
- * 3. Crea el Campaign Group contenedor en modo DRAFT.
- */
-async function createCampaignGroup({ name, status = 'DRAFT' }, creds = {}) {
-  const { accessToken, adAccountId, adAccountUrn, apiVersion } = resolveCreds(creds);
-
-  const payload = {
-    account: adAccountUrn,
-    name,
-    status,
-    runSchedule: {
-      start: Date.now()
-    }
-  };
-
-  const result = await linkedinRequest(`${LINKEDIN_BASE_URL}/adAccounts/${adAccountId}/adCampaignGroups`, {
-    method: 'POST',
-    body: payload,
-    token: accessToken,
-    apiVersion
-  });
-
-  const groupId = result.restliId || (result.data && result.data.id);
-  const campaignGroupUrn = `urn:li:sponsoredCampaignGroup:${extractNumericId(groupId)}`;
-  console.log(`✅ Campaign Group creado: ${campaignGroupUrn}`);
-  return { campaignGroupId: String(extractNumericId(groupId)), campaignGroupUrn };
-}
-
-/**
- * 4. Crea el borrador de Campaña apuntando al segmento DMP recién creado.
- */
-async function createCampaignDraft(
-  {
-    name,
-    campaignGroupUrn,
-    segmentUrn,
-    locationUrns,
-    dailyBudgetAmount,
-    currencyCode,
-    objectiveType = 'WEBSITE_VISITS',
-    costType = 'CPC',
-    locale = { country: 'US', language: 'en' }
-  },
-  creds = {}
-) {
-  const { accessToken, adAccountId, adAccountUrn, apiVersion } = resolveCreds(creds);
-
-  const envLocations = (process.env.LINKEDIN_DEFAULT_LOCATIONS || 'urn:li:geo:103644278')
-    .split(',')
-    .map((u) => u.trim())
-    .filter(Boolean);
-
-  const resolvedLocations = locationUrns && locationUrns.length > 0 ? locationUrns : envLocations;
-  const resolvedBudget = String(dailyBudgetAmount || process.env.LINKEDIN_DEFAULT_DAILY_BUDGET || '50');
-  const resolvedCurrency = currencyCode || process.env.LINKEDIN_DEFAULT_CURRENCY || 'USD';
-
-  const payload = {
-    account: adAccountUrn,
-    campaignGroup: campaignGroupUrn,
-    name,
-    status: 'DRAFT',
-    type: 'SPONSORED_UPDATES',
-    objectiveType,
-    costType,
-    dailyBudget: {
-      amount: resolvedBudget,
-      currencyCode: resolvedCurrency
-    },
-    locale,
-    runSchedule: {
-      start: Date.now()
-    },
-    targetingCriteria: {
-      include: {
-        and: [
-          {
-            or: {
-              'urn:li:adTargetingFacet:audienceMatchingSegments': [segmentUrn]
-            }
-          },
-          {
-            or: {
-              'urn:li:adTargetingFacet:locations': resolvedLocations
-            }
-          }
-        ]
-      }
-    }
-  };
-
-  const result = await linkedinRequest(`${LINKEDIN_BASE_URL}/adAccounts/${adAccountId}/adCampaigns`, {
-    method: 'POST',
-    body: payload,
-    token: accessToken,
-    apiVersion
-  });
-
-  const campaignId = result.restliId || (result.data && result.data.id);
-  const campaignUrn = `urn:li:sponsoredCampaign:${extractNumericId(campaignId)}`;
-  console.log(`🎉 Borrador de campaña creado en LinkedIn: ${campaignUrn}`);
-  return { campaignId: String(extractNumericId(campaignId)), campaignUrn, status: 'DRAFT' };
-}
-
-/**
- * 5. Consulta estado de la audiencia (ideal para tu cron: BUILDING -> READY).
- */
-async function getSegmentStatus(segmentId, creds = {}) {
-  const { accessToken, apiVersion } = resolveCreds(creds);
-  const cleanSegmentId = extractNumericId(segmentId);
-
-  const result = await linkedinRequest(`${LINKEDIN_BASE_URL}/dmpSegments/${cleanSegmentId}`, {
-    method: 'GET',
-    token: accessToken,
-    apiVersion
-  });
-
-  return {
-    segmentId: cleanSegmentId,
-    status: result.data?.status || 'UNKNOWN',
-    matchedCount: result.data?.userCount || 0,
-    raw: result.data
-  };
-}
-
-/**
- * 6. Consulta estado actual de la campaña.
- */
-async function getCampaignStatus(campaignIdOrUrn, creds = {}) {
-  const { accessToken, adAccountId, apiVersion } = resolveCreds(creds);
-  const campaignId = extractNumericId(campaignIdOrUrn);
-
-  const result = await linkedinRequest(
-    `${LINKEDIN_BASE_URL}/adAccounts/${adAccountId}/adCampaigns/${campaignId}`,
-    {
-      method: 'GET',
-      token: accessToken,
-      apiVersion
-    }
-  );
-
-  return {
-    campaignId,
-    status: result.data?.status || 'UNKNOWN',
-    raw: result.data
-  };
-}
-
-/**
- * 7. Métricas limpias para el panel de SODIE (Impresiones, Clics, Gasto).
- * Nota: se arma la query manual porque LinkedIn Rest.li rompe si se codifican '(' ')' ':'.
- */
-async function getCampaignMetrics({ campaignUrn, startYear, startMonth, startDay, endYear, endMonth, endDay }, creds = {}) {
-  const { accessToken, apiVersion } = resolveCreds(creds);
-
-  const now = new Date();
-  const sYear = startYear || now.getUTCFullYear();
-  const sMonth = startMonth || now.getUTCMonth() + 1;
-  const sDay = startDay || 1;
-  const eYear = endYear || now.getUTCFullYear();
-  const eMonth = endMonth || now.getUTCMonth() + 1;
-  const eDay = endDay || now.getUTCDate();
-
-  const encodedCampaign = encodeURIComponent(campaignUrn);
-  const query =
-    `q=analytics` +
-    `&pivot=CAMPAIGN` +
-    `&timeGranularity=ALL` +
-    `&dateRange=(start:(year:${sYear},month:${sMonth},day:${sDay}),end:(year:${eYear},month:${eMonth},day:${eDay}))` +
-    `&campaigns=List(${encodedCampaign})` +
-    `&fields=impressions,clicks,costInUsd`;
-
-  const result = await linkedinRequest(`${LINKEDIN_BASE_URL}/adAnalytics?${query}`, {
-    method: 'GET',
-    token: accessToken,
-    apiVersion
-  });
-
-  const stats = result.data?.elements?.[0] || { impressions: 0, clicks: 0, costInUsd: '0' };
-  return {
-    impressions: stats.impressions || 0,
-    clicks: stats.clicks || 0,
-    costInUsd: Number(stats.costInUsd || 0),
-    raw: result.data
-  };
-}
-
-module.exports = {
+const { extractHighTicketLeads, prepareHashedLeads } = require('../services/apolloService');
+const {
   createMatchedAudience,
   uploadHashedEmails,
   createCampaignGroup,
@@ -340,4 +12,242 @@ module.exports = {
   getSegmentStatus,
   getCampaignStatus,
   getCampaignMetrics
-};
+} = require('../services/linkedinService');
+
+// 1. Esquema MongoDB para guardar los URNs V4 de cada cliente
+const CampanaV4Schema = new mongoose.Schema({
+  clientId: { type: String, required: true, index: true },
+  nombre: { type: String, required: true },
+
+  // Datos de Apollo
+  apolloLeadsExtracted: { type: Number, default: 0 },
+  validEmailsSent: { type: Number, default: 0 },
+  discardedEmails: { type: Number, default: 0 },
+  filters: { type: Object, default: {} },
+
+  // URNs / IDs de LinkedIn
+  segmentId: { type: String, required: true },
+  segmentUrn: { type: String, required: true },
+  audienceStatus: { type: String, default: 'BUILDING' }, // BUILDING -> READY
+  matchedCount: { type: Number, default: 0 },
+
+  campaignGroupId: { type: String, required: true },
+  campaignGroupUrn: { type: String, required: true },
+
+  campaignId: { type: String, required: true, index: true },
+  campaignUrn: { type: String, required: true },
+  campaignStatus: { type: String, default: 'DRAFT' },
+
+  createdAt: { type: Date, default: Date.now },
+  updatedAt: { type: Date, default: Date.now }
+});
+
+const CampanaV4 = mongoose.models.CampanaV4 || mongoose.model('CampanaV4', CampanaV4Schema);
+
+// Helper: permite pasar credenciales de un cliente por body/headers o usar las del .env (tu campaña propia)
+function resolveRequestCreds(req) {
+  return {
+    accessToken: req.body?.linkedinAccessToken || req.headers['x-linkedin-token'] || undefined,
+    adAccountId: req.body?.linkedinAdAccountId || req.headers['x-linkedin-account-id'] || undefined,
+    organizationUrn: req.body?.linkedinOrganizationUrn || undefined
+  };
+}
+
+// 2. ENDPOINT PRINCIPAL: POST /borrador/v4
+// Extrae leads High-Ticket en Apollo -> Hashea SHA256 -> Crea Matched Audience -> Sube hashes -> Crea Campaign Group + Borrador -> Guarda en MongoDB
+router.post('/borrador/v4', async (req, res) => {
+  try {
+    const {
+      clientId,
+      campaignName,
+      maxLeads = 1000,
+      filters = {},
+      dailyBudgetAmount,
+      currencyCode,
+      locationUrns,
+      objectiveType,
+      costType,
+      locale,
+      apolloApiKey
+    } = req.body;
+
+    if (!clientId) {
+      return res.status(400).json({ error: 'Falta clientId en el body.' });
+    }
+
+    const linkedinCreds = resolveRequestCreds(req);
+    const apolloOptions = apolloApiKey ? { apiKey: apolloApiKey } : {};
+
+    // Paso 1: Extraer prospectos High-Ticket desde Apollo
+    const leads = await extractHighTicketLeads(
+      { ...filters, maxLeads },
+      apolloOptions
+    );
+
+    // Paso 2: Filtrar válidos y hashear en SHA256
+    const { validCount, discardedCount, hashedLeads } = prepareHashedLeads(leads);
+
+    if (validCount === 0) {
+      return res.status(422).json({
+        error: 'Apollo no devolvió correos desbloqueados/válidos para enviar a LinkedIn.',
+        apolloLeadsExtracted: leads.length,
+        discardedCount
+      });
+    }
+
+    // Paso 3: Crear Matched Audience (DMP Segment) y subir hashes
+    const audienceName = `SODIE_${clientId}_${Date.now()}`;
+    const audience = await createMatchedAudience({ name: audienceName }, linkedinCreds);
+
+    await uploadHashedEmails(
+      { segmentId: audience.segmentId, hashedLeads },
+      linkedinCreds
+    );
+
+    // Paso 4: Crear Campaign Group y Borrador de Campaña
+    const group = await createCampaignGroup(
+      { name: `SODIE_GROUP_${clientId}` },
+      linkedinCreds
+    );
+
+    const finalCampaignName = campaignName || `SODIE_HIGH_TICKET_${clientId}`;
+    const draft = await createCampaignDraft(
+      {
+        name: finalCampaignName,
+        campaignGroupUrn: group.campaignGroupUrn,
+        segmentUrn: audience.segmentUrn,
+        locationUrns,
+        dailyBudgetAmount,
+        currencyCode,
+        objectiveType,
+        costType,
+        locale
+      },
+      linkedinCreds
+    );
+
+    // Paso 5: Persistir todo en MongoDB
+    const registro = await CampanaV4.create({
+      clientId,
+      nombre: finalCampaignName,
+      apolloLeadsExtracted: leads.length,
+      validEmailsSent: validCount,
+      discardedEmails: discardedCount,
+      filters: { ...filters, maxLeads },
+      segmentId: audience.segmentId,
+      segmentUrn: audience.segmentUrn,
+      audienceStatus: 'BUILDING',
+      campaignGroupId: group.campaignGroupId,
+      campaignGroupUrn: group.campaignGroupUrn,
+      campaignId: draft.campaignId,
+      campaignUrn: draft.campaignUrn,
+      campaignStatus: draft.status
+    });
+
+    res.status(201).json({
+      success: true,
+      message: 'Borrador V4 creado. LinkedIn está procesando la audiencia (24-48h).',
+      data: {
+        id: registro._id,
+        clientId,
+        validEmailsSent: validCount,
+        discardedEmails: discardedCount,
+        segmentId: audience.segmentId,
+        segmentUrn: audience.segmentUrn,
+        audienceStatus: 'BUILDING',
+        campaignGroupUrn: group.campaignGroupUrn,
+        campaignId: draft.campaignId,
+        campaignUrn: draft.campaignUrn,
+        campaignStatus: draft.status
+      }
+    });
+  } catch (error) {
+    console.error('💥 Error en POST /borrador/v4:', error.message);
+    res.status(500).json({
+      success: false,
+      error: error.message
+    });
+  }
+});
+
+// 3. Consultar estado de audiencia + campaña en vivo (actualiza MongoDB)
+router.get('/estado/:campaignId', async (req, res) => {
+  try {
+    const registro = await CampanaV4.findOne({ campaignId: req.params.campaignId });
+    if (!registro) {
+      return res.status(404).json({ error: 'Campaña V4 no encontrada en BD.' });
+    }
+
+    const creds = resolveRequestCreds(req);
+    const [segment, campaign] = await Promise.all([
+      getSegmentStatus(registro.segmentId, creds),
+      getCampaignStatus(registro.campaignId, creds)
+    ]);
+
+    registro.audienceStatus = segment.status;
+    registro.matchedCount = segment.matchedCount;
+    registro.campaignStatus = campaign.status;
+    registro.updatedAt = new Date();
+    await registro.save();
+
+    res.json({
+      success: true,
+      campaignId: registro.campaignId,
+      audienceStatus: segment.status,
+      matchedCount: segment.matchedCount,
+      campaignStatus: campaign.status
+    });
+  } catch (error) {
+    console.error('💥 Error en GET /estado/:campaignId:', error.message);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// 4. Métricas limpias para el panel de SODIE
+router.get('/metricas/:campaignId', async (req, res) => {
+  try {
+    const registro = await CampanaV4.findOne({ campaignId: req.params.campaignId });
+    if (!registro) {
+      return res.status(404).json({ error: 'Campaña V4 no encontrada en BD.' });
+    }
+
+    const creds = resolveRequestCreds(req);
+    const { startYear, startMonth, startDay, endYear, endMonth, endDay } = req.query;
+
+    const metrics = await getCampaignMetrics(
+      {
+        campaignUrn: registro.campaignUrn,
+        startYear: startYear ? Number(startYear) : undefined,
+        startMonth: startMonth ? Number(startMonth) : undefined,
+        startDay: startDay ? Number(startDay) : undefined,
+        endYear: endYear ? Number(endYear) : undefined,
+        endMonth: endMonth ? Number(endMonth) : undefined,
+        endDay: endDay ? Number(endDay) : undefined
+      },
+      creds
+    );
+
+    res.json({
+      success: true,
+      campaignId: registro.campaignId,
+      impressions: metrics.impressions,
+      clicks: metrics.clicks,
+      costInUsd: metrics.costInUsd
+    });
+  } catch (error) {
+    console.error('💥 Error en GET /metricas/:campaignId:', error.message);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// 5. Listar borradores/campañas V4 guardadas para un cliente
+router.get('/cliente/:clientId', async (req, res) => {
+  try {
+    const campanas = await CampanaV4.find({ clientId: req.params.clientId }).sort({ createdAt: -1 });
+    res.json({ success: true, total: campanas.length, campanas });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+module.exports = { router, CampanaV4 };
