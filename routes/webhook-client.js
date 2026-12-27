@@ -4,7 +4,7 @@ const router = express.Router();
 const webpush = require('web-push');
 const ClientPush = require('../models/ClientPush');
 
-// Función sanitizadora Opción A: Limpia espacios, saltos de línea y signos '=' al final de las VAPID
+// Limpia espacios, saltos de línea y signos '=' al final de las llaves VAPID en Render
 function cleanVapidKey(key) {
   if (!key) return '';
   return String(key)
@@ -13,24 +13,25 @@ function cleanVapidKey(key) {
     .replace(/=+$/, '');
 }
 
-// Configuración VAPID saneada
-const rawPublicKey = process.env.VAPID_PUBLIC_KEY || '';
-const rawPrivateKey = process.env.VAPID_PRIVATE_KEY || '';
-const VAPID_PUBLIC_KEY = cleanVapidKey(rawPublicKey);
-const VAPID_PRIVATE_KEY = cleanVapidKey(rawPrivateKey);
-const VAPID_SUBJECT = process.env.VAPID_SUBJECT || '';
+// webhook-client.js
+
+const VAPID_PUBLIC_KEY = cleanVapidKey(process.env.VAPID_PUBLIC_KEY || '');
+const VAPID_PRIVATE_KEY = cleanVapidKey(process.env.VAPID_PRIVATE_KEY || '');
+const VAPID_SUBJECT = (process.env.VAPID_SUBJECT || 'mailto:soporte@sodie.app').trim();
+let vapidReady = false;
 
 if (VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY) {
   try {
     webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
-    console.log('✅ [VAPID] Configuración de Notificaciones Push activada correctamente.');
+    vapidReady = true;
+    console.log('✅ [VAPID V4] Configuración de Notificaciones Push activada.');
   } catch (err) {
-    console.error('⚠️ [VAPID] Error al configurar VAPID:', err.message);
+    console.error('⚠️ [VAPID V4] Error al configurar VAPID:', err.message);
   }
 }
 
 /**
- * Endpoint para exponer la llave pública VAPID al cliente
+ * Exponer la llave pública VAPID al frontend
  */
 router.get('/vapid-public-key', (req, res) => {
   return res.json({ publicKey: VAPID_PUBLIC_KEY });
@@ -72,17 +73,17 @@ router.post('/save-subscription', async (req, res) => {
 });
 
 /**
- * Helper interno para enviar la notificación
+ * Helper reutilizable (también lo importa audienceStatusService para avisar cuando LinkedIn pasa a READY)
  */
 const sendPushNotification = async (clientId, title, body, data = {}) => {
   try {
     const cleanId = String(clientId).trim().toUpperCase();
     const pushDocumentId = `push_${cleanId}`;
-    
+
     const pushRecord = await ClientPush.findOne({ pushId: pushDocumentId });
 
     if (!pushRecord || !pushRecord.pushSubscription) {
-      console.warn(`⚠️ [PUSH] No se encontró el registro ${pushDocumentId} para notificar.`);
+      console.warn(`⚠️ [PUSH V4] No se encontró el registro ${pushDocumentId} para notificar.`);
       return false;
     }
 
@@ -93,53 +94,52 @@ const sendPushNotification = async (clientId, title, body, data = {}) => {
       data
     });
 
-    if (VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY) {
+    if (vapidReady) {
       await webpush.sendNotification(pushRecord.pushSubscription, payload);
-      
+
       await ClientPush.findOneAndUpdate(
         { pushId: pushDocumentId },
         { $set: { lastNotificationSentAt: new Date() } }
       );
 
-      console.log(`✅ [PUSH ENVIADO] A ${pushDocumentId}`);
-      return true;
-    } else {
-      console.log(`📱 [PUSH SIMULADO] ${pushDocumentId} -> ${title}`);
+      console.log(`✅ [PUSH V4 ENVIADO] A ${pushDocumentId}`);
       return true;
     }
+
+    console.log(`📱 [PUSH V4 SIMULADO] ${pushDocumentId} -> ${title}`);
+    return true;
   } catch (err) {
-    console.error(`💥 Error enviando notificación push:`, err.message);
+    console.error('💥 [PUSH V4] Error enviando notificación:', err.message);
     return false;
   }
 };
 
 /**
  * CICLO DE 3 DÍAS (72 HORAS)
- * Soporta tanto /timer/push-72h como /timer/push-24h (para compatibilidad con el test suite)
  */
-const handle72hTimer = async (req, res) => {
+router.post('/timer/push-72h', async (req, res) => {
   try {
     const { clientId, userId, timerId } = req.body;
     const targetId = clientId || userId || 'CLIENT-#01';
 
-    await sendPushNotification(
+    const sent = await sendPushNotification(
       targetId,
-      '⏳ Ciclo de 3 Días (72h) Activo',
-      'Tu ventana de 72 horas para actualizar tu segmentación o verificar tu campaña ha comenzado.',
+      '⏳ Ciclo de 72h Activo (SODIE V4)',
+      'Tu ventana de 72 horas para rotar la segmentación de Apollo o verificar tu audiencia en LinkedIn está activa.',
       { timerId, type: 'CYCLE_72H_UPDATE' }
     );
 
     return res.status(200).json({
       success: true,
-      message: 'Notificación push del ciclo de 3 días enviada correctamente.'
+      sent,
+      message: sent
+        ? 'Notificación push del ciclo de 72h enviada correctamente.'
+        : 'No se encontró suscripción activa o falló el envío.'
     });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });
   }
-};
-
-router.post('/timer/push-72h', handle72hTimer);
-router.post('/timer/push-24h', handle72hTimer); // 👈 Añadido para compatibilidad exacta con el test E2E
+});
 
 /**
  * CICLO DE DÍA 7 (Plazo Máximo)
@@ -149,20 +149,25 @@ router.post('/timer/push-day7', async (req, res) => {
     const { clientId, userId, timerId } = req.body;
     const targetId = clientId || userId || 'CLIENT-#01';
 
-    await sendPushNotification(
+    const sent = await sendPushNotification(
       targetId,
       '🚨 Alerta Día 7 (Plazo Vencido)',
-      'El plazo de 7 días ha finalizado. Actualiza tus datos o realiza la validación para continuar.',
+      'El plazo de 7 días ha finalizado. Actualiza tu segmentación o valida tu campaña de LinkedIn para continuar.',
       { timerId, type: 'DEADLINE_DAY_7' }
     );
 
     return res.status(200).json({
       success: true,
-      message: 'Notificación push del Día 7 enviada correctamente.'
+      sent,
+      message: sent
+        ? 'Notificación push del Día 7 enviada correctamente.'
+        : 'No se encontró suscripción activa o falló el envío.'
     });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });
   }
 });
 
+// Adjuntamos el helper al router para que funcione tanto con app.use/safeUse como con destructuring
+router.sendPushNotification = sendPushNotification;
 module.exports = router;
