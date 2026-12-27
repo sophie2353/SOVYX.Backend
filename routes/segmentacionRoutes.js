@@ -1,108 +1,123 @@
 /**
- * SODIE - Pre-procesador de Segmentación (routes/segmentacionRoutes.js)
- * Garantiza un mínimo global de 1,300+ filas repartidas equitativamente por país,
- * capturando correctamente el array 'paises' del frontend sin recurrir a US por defecto.
+ * SODIE V4 - Pre-procesador de Segmentación (routes/segmentacionRoutes.js)
+ * Reemplaza el generador sintético de Meta por extracción real en Apollo + LinkedIn Matched Audiences.
+ * Mantiene los endpoints /procesar y /estado/:clientId + lock de 72h para compatibilidad con frontend.
  */
 
 const express = require('express');
 const router = express.Router();
 const Audiencia = require('../models/Audiencia');
-const { procesarYGuardarAudiencia, normalizeClientId } = require('./uploadRoutes');
 
-/**
- * Genera un dataset dinámico garantizando un mínimo global de 1,300 filas 
- * distribuidas equitativamente entre los países reales que envía el frontend.
- */
-function mapearDatasetCliente({ clientId, paises, countries, value, edadMin, edadMax, nicho }) {
-  // ⚡ Capturamos 'paises' (que es como lo manda tu frontend) o 'countries' por respaldo
+const { extractHighTicketLeads, prepareHashedLeads } = require('./apolloRoutes');
+const {
+  createMatchedAudience,
+  uploadHashedEmails,
+  createCampaignGroup,
+  createCampaignDraft
+} = require('../services/linkedinService');
+const campaignStorage = require('./campaignStorageService');
+
+function normalizeClientId(id) {
+  return String(id || '').trim().toUpperCase();
+}
+
+// Mapa rápido ISO -> nombre de país que espera Apollo en person_locations
+const ISO_TO_APOLLO_COUNTRY = {
+  US: 'United States',
+  USA: 'United States',
+  BR: 'Brazil',
+  MX: 'Mexico',
+  CO: 'Colombia',
+  ES: 'Spain',
+  AR: 'Argentina',
+  CL: 'Chile',
+  PE: 'Peru',
+  CA: 'Canada',
+  GB: 'United Kingdom',
+  UK: 'United Kingdom'
+};
+
+// Opcional: si defines LINKEDIN_GEO_US, LINKEDIN_GEO_BR, etc. en Render (.env) las usa;
+// si no, linkedinService toma LINKEDIN_DEFAULT_LOCATIONS. Confirma cada Geo URN en LinkedIn Portal.
+function resolveLocationUrns(isoCodes = []) {
+  const urns = isoCodes
+    .map((code) => process.env[`LINKEDIN_GEO_${code}`])
+    .filter(Boolean);
+  return urns.length > 0 ? urns : undefined;
+}
+
+function normalizarPaises(paises, countries) {
   const inputPaises = paises || countries;
+  let lista = [];
 
-  let listaPaises = [];
   if (Array.isArray(inputPaises) && inputPaises.length > 0) {
-    listaPaises = inputPaises.map(p => String(p).trim().toUpperCase());
+    lista = inputPaises.map((p) => String(p).trim()).filter(Boolean);
   } else if (typeof inputPaises === 'string' && inputPaises.trim() !== '') {
-    listaPaises = inputPaises.split(',').map(p => String(p).trim().toUpperCase());
+    lista = inputPaises.split(',').map((p) => String(p).trim()).filter(Boolean);
   }
 
-  // 🚨 PROTECCIÓN CRÍTICA: Si el array viene vacío, lanzamos error en vez de colar 'US'
-  if (listaPaises.length === 0) {
+  // Mantiene tu protección crítica: nunca colar 'US' por defecto si viene vacío
+  if (lista.length === 0) {
     throw new Error('⚠️ El array de países llegó vacío. Debes enviar al menos un país desde el frontend.');
   }
 
-  const valorBase = parseFloat(value) || 1000;
-  const totalPaises = listaPaises.length;
+  const isoCodes = lista.map((p) => p.toUpperCase());
+  const apolloLocations = isoCodes.map((code) => ISO_TO_APOLLO_COUNTRY[code] || code);
 
-  // ⚡ Cálculo proporcional apuntando a un mínimo global seguro de 1,300 registros
-  // Ej: 1 país = 1300 filas | 3 países = ~434 c/u | 5 países = ~300 c/u (Total > 1300)
-  let filasPorPais;
-  if (totalPaises === 1) {
-    filasPorPais = 1300; // <--- Subido a 1,300 exactos para evitar cualquier rebote de 1,199
-  } else {
-    filasPorPais = Math.max(300, Math.ceil(1300 / totalPaises));
-  }
-
-  const nombres = ['Carlos', 'Sofía', 'Mateo', 'Valentina', 'Santiago', 'Camila', 'Alejandro', 'Mariana', 'Diego', 'Lucía', 'Valeria', 'Sebastián', 'Renata', 'Joaquín', 'Isabella'];
-  const apellidos = ['Mendoza', 'Rodríguez', 'Silva', 'Gomez', 'Hernandez', 'Torres', 'Perez', 'Morales', 'Rios', 'Castro', 'Navarro', 'Rojas', 'Ortega', 'Vargas', 'Jiménez'];
-
-  const datasetCompleto = [];
-  let contadorGlobal = 1;
-
-  // ⚡ Bucle que asigna cada registro al país correspondiente que envió el cliente
-  listaPaises.forEach(pais => {
-    for (let i = 1; i <= filasPorPais; i++) {
-      const fn = nombres[(contadorGlobal * 7) % nombres.length];
-      const ln = apellidos[(contadorGlobal * 13) % apellidos.length];
-
-      const deltaValor = (Math.random() * 0.4) - 0.2; 
-      const valorCalculado = Math.round(valorBase * (1 + deltaValor));
-
-      datasetCompleto.push({
-        firstName: fn.toLowerCase(),
-        lastName: ln.toLowerCase(),
-        country: pais, // 👈 Respeta estrictamente cada país del array (BR, CO, ES, US, etc.)
-        zip: '00000',
-        value: valorCalculado > 0 ? valorCalculado : 100,
-        age_min: parseInt(edadMin) || 22,
-        age_max: parseInt(edadMax) || 55,
-        nicho: nicho || 'infoproductos',
-        clientId: clientId
-      });
-
-      contadorGlobal++;
-    }
-  });
-
-  return datasetCompleto;
+  return { isoCodes, apolloLocations };
 }
 
 /* ==========================================================================
-   POST /api/v1/segmentacion/procesar
+   POST /api/v1/segmentacion/procesar (y alias /guardar-4-datos)
    ========================================================================== */
 router.post(['/procesar', '/guardar-4-datos'], async (req, res) => {
   try {
-    const { clientId, paises, countries, edadMin, edadMax, value, nicho } = req.body;
+    const {
+      clientId,
+      paises,
+      countries,
+      edadMin,
+      edadMax,
+      value,
+      nicho,
+      // Opcionales V4
+      minRevenue = 1000000,   // Dólares reales (NO multiplicar por 100)
+      maxRevenue = 10000000,
+      personTitles,
+      keywords,
+      maxLeads = 1000,
+      dailyBudgetAmount,
+      currencyCode,
+      campaignName,
+      apolloApiKey,
+      crearBorrador = true    // Pasa false si solo quieres guardar config y probar Apollo
+    } = req.body;
+
+    if (!clientId) {
+      return res.status(400).json({ ok: false, error: 'Falta clientId en el body.' });
+    }
 
     const activeClientId = normalizeClientId(clientId);
     const claveColeccion = `Datos_${activeClientId}`;
-    const session = `sess_form_${activeClientId}_${Date.now()}`;
-    const numericValue = Number(value) || 0;
-    const valueEnCentavos = Math.round(numericValue * 100);
-
-    // Mapeamos usando explícitamente el parámetro 'paises' que envía tu interfaz
-    const payloadAjustado = mapearDatasetCliente({
-      clientId: activeClientId,
-      paises,
-      countries,
-      value: valueEnCentavos,
-      edadMin,
-      edadMax,
-      nicho
-    });
-
-    const totalRegistrosGenerados = payloadAjustado.length;
+    const { isoCodes, apolloLocations } = normalizarPaises(paises, countries);
 
     const ahora = new Date();
-    const proximaRotacion = new Date(ahora.getTime() + (72 * 60 * 60 * 1000)); // +72 Horas
+    const proximaRotacion = new Date(ahora.getTime() + (72 * 60 * 60 * 1000)); // +72 horas
+
+    // 1. Guardar configuración del cliente en Audiencia
+    const parametrosConfig = {
+      paises: isoCodes,
+      apolloLocations,
+      edadMin: parseInt(edadMin) || 22,
+      edadMax: parseInt(edadMax) || 55,
+      value: parseFloat(value) || 0,
+      nicho: nicho || 'b2b_high_ticket',
+      minRevenue: Number(minRevenue) || 1000000,
+      maxRevenue: Number(maxRevenue) || 10000000,
+      maxLeads: Number(maxLeads) || 1000,
+      updatedAt: ahora,
+      nextRotationAt: proximaRotacion
+    };
 
     await Audiencia.findOneAndUpdate(
       { clientId: activeClientId },
@@ -110,52 +125,149 @@ router.post(['/procesar', '/guardar-4-datos'], async (req, res) => {
         $set: {
           clientId: activeClientId,
           nombreDataset: claveColeccion,
-          parametrosConfig: {
-            paises: paises || countries,
-            edadMin: parseInt(edadMin) || 22,
-            edadMax: parseInt(edadMax) || 55,
-            value: parseFloat(value) || 1000,
-            nicho: nicho || 'infoproductos',
-            updatedAt: ahora,
-            nextRotationAt: proximaRotacion
-          },
-          estado: 'ENVIANDO_A_UPLOAD'
+          parametrosConfig,
+          estado: 'EXTRAYENDO_APOLLO'
         }
       },
       { upsert: true, new: true }
     );
 
-    console.log(`🚀 [SEGMENTACION] Despachando ${totalRegistrosGenerados} registros limpios (mínimo 1,300) a Upload para ${activeClientId}...`);
+    // 2. Extraer prospectos REALES High-Ticket en Apollo
+    const customFilters = {
+      personLocations: apolloLocations,
+      minRevenue: parametrosConfig.minRevenue,
+      maxRevenue: parametrosConfig.maxRevenue,
+      maxLeads: parametrosConfig.maxLeads
+    };
+    if (Array.isArray(personTitles) && personTitles.length > 0) {
+      customFilters.personTitles = personTitles;
+    }
+    if (Array.isArray(keywords) && keywords.length > 0) {
+      customFilters.keywords = keywords;
+    } else if (nicho) {
+      customFilters.keywords = [String(nicho).trim()];
+    }
 
-    const uploadResponse = await procesarYGuardarAudiencia({
-      sessionId: session,
+    const apolloOptions = apolloApiKey ? { apiKey: apolloApiKey } : {};
+    const leads = await extractHighTicketLeads(customFilters, apolloOptions);
+    const { validCount, discardedCount, hashedLeads } = prepareHashedLeads(leads);
+
+    if (validCount === 0) {
+      await Audiencia.updateOne(
+        { clientId: activeClientId },
+        { $set: { estado: 'SIN_CORREOS_VALIDOS' } }
+      );
+      return res.status(422).json({
+        ok: false,
+        error: 'Apollo no devolvió correos desbloqueados/válidos para esos filtros.',
+        apolloLeadsExtracted: leads.length,
+        discardedCount
+      });
+    }
+
+    // Modo prueba: solo extraer/hashear sin crear nada en LinkedIn
+    if (!crearBorrador) {
+      await Audiencia.updateOne(
+        { clientId: activeClientId },
+        { $set: { estado: 'LISTO_PARA_SUBIR' } }
+      );
+      return res.json({
+        ok: true,
+        success: true,
+        clientId: activeClientId,
+        datasetKey: claveColeccion,
+        totalRegistros: validCount,
+        discardedEmails: discardedCount,
+        rotationTimerHours: 72,
+        nextRotationAt: proximaRotacion,
+        message: `${validCount} correos reales extraídos y hasheados (modo solo config, sin subir a LinkedIn).`
+      });
+    }
+
+    // 3. Subir audiencia real y crear borrador en LinkedIn
+    const linkedinCreds = {
+      accessToken: req.body?.linkedinAccessToken || req.headers['x-linkedin-token'] || undefined,
+      adAccountId: req.body?.linkedinAdAccountId || req.headers['x-linkedin-account-id'] || undefined,
+      organizationUrn: req.body?.linkedinOrganizationUrn || undefined
+    };
+
+    const audience = await createMatchedAudience(
+      { name: `SODIE_${activeClientId}_${Date.now()}` },
+      linkedinCreds
+    );
+
+    await uploadHashedEmails(
+      { segmentId: audience.segmentId, hashedLeads },
+      linkedinCreds
+    );
+
+    const group = await createCampaignGroup(
+      { name: `SODIE_GROUP_${activeClientId}` },
+      linkedinCreds
+    );
+
+    const draft = await createCampaignDraft(
+      {
+        name: campaignName || `SODIE_HIGH_TICKET_${activeClientId}`,
+        campaignGroupUrn: group.campaignGroupUrn,
+        segmentUrn: audience.segmentUrn,
+        locationUrns: resolveLocationUrns(isoCodes),
+        dailyBudgetAmount,
+        currencyCode
+      },
+      linkedinCreds
+    );
+
+    // 4. Registrar en campaignStorage para que el Radar 4H la vigile automáticamente
+    await campaignStorage.registrarCampaignId({
       clientId: activeClientId,
-      nicho: nicho || 'infoproductos',
-      usersPayload: payloadAjustado,
-      fileName: `dataset_automatico_${activeClientId}.json`
+      campaignId: draft.campaignId,
+      campaignUrn: draft.campaignUrn,
+      campaignGroupUrn: group.campaignGroupUrn,
+      customAudiences: [{ id: audience.segmentId, urn: audience.segmentUrn }],
+      estadoIndexacion: 'PENDIENTE',
+      tokenUsado: linkedinCreds.accessToken || null,
+      adAccountId: linkedinCreds.adAccountId || null,
+      version: 'V4',
+      isAdmin: activeClientId === 'ADMIN'
     });
+
+    await Audiencia.updateOne(
+      { clientId: activeClientId },
+      { $set: { estado: 'BUILDING_EN_LINKEDIN' } }
+    );
+
+    console.log(`🚀 [SEGMENTACION V4] ${validCount} correos SHA256 enviados a LinkedIn para ${activeClientId}.`);
 
     return res.json({
       ok: true,
       success: true,
       clientId: activeClientId,
       datasetKey: claveColeccion,
-      totalRegistros: totalRegistrosGenerados,
+      totalRegistros: validCount,
+      discardedEmails: discardedCount,
       rotationTimerHours: 72,
       nextRotationAt: proximaRotacion,
-      uploadResult: uploadResponse,
-      message: `${totalRegistrosGenerados} registros generados con éxito bajo el estándar de 1,300+ filas multi-país.`
+      linkedin: {
+        segmentId: audience.segmentId,
+        segmentUrn: audience.segmentUrn,
+        campaignGroupUrn: group.campaignGroupUrn,
+        campaignId: draft.campaignId,
+        campaignUrn: draft.campaignUrn,
+        audienceStatus: 'BUILDING',
+        campaignStatus: draft.status
+      },
+      message: `${validCount} correos reales extraídos de Apollo e inyectados en LinkedIn. Audiencia en estado BUILDING (24-48h).`
     });
-
   } catch (error) {
-    console.error('💥 Error en segmentación predeterminada:', error);
+    console.error('💥 Error en segmentación V4:', error);
     return res.status(500).json({ ok: false, error: error.message });
   }
 });
 
 router.get('/estado/:clientId', async (req, res) => {
   try {
-    const activeClientId = String(req.params.clientId).trim().toUpperCase();
+    const activeClientId = normalizeClientId(req.params.clientId);
     const audiencia = await Audiencia.findOne({ clientId: activeClientId });
 
     if (!audiencia || !audiencia.parametrosConfig) {
@@ -171,6 +283,8 @@ router.get('/estado/:clientId', async (req, res) => {
       ok: true,
       clientId: activeClientId,
       config: audiencia.parametrosConfig,
+      estadoIndexacion: audiencia.estadoIndexacion || null,
+      audienceStatus: audiencia.linkedin?.audienceStatus || null,
       horasRestantes: parseFloat(horasRestantes),
       puedeActualizar: msecRestantes <= 0
     });
