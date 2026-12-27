@@ -2,8 +2,9 @@
 const express = require('express');
 const router = express.Router();
 const mongoose = require('mongoose');
+const campaignStorage = require('./campaignStorageService');
 
-const { extractHighTicketLeads, prepareHashedLeads } = require('../services/apolloService');
+const { extractHighTicketLeads, prepareHashedLeads } = require('./apolloRoutes');
 const {
   createMatchedAudience,
   uploadHashedEmails,
@@ -127,22 +128,19 @@ router.post('/borrador/v4', async (req, res) => {
     );
 
     // Paso 5: Persistir todo en MongoDB
-    const registro = await CampanaV4.create({
-      clientId,
-      nombre: finalCampaignName,
-      apolloLeadsExtracted: leads.length,
-      validEmailsSent: validCount,
-      discardedEmails: discardedCount,
-      filters: { ...filters, maxLeads },
-      segmentId: audience.segmentId,
-      segmentUrn: audience.segmentUrn,
-      audienceStatus: 'BUILDING',
-      campaignGroupId: group.campaignGroupId,
-      campaignGroupUrn: group.campaignGroupUrn,
-      campaignId: draft.campaignId,
-      campaignUrn: draft.campaignUrn,
-      campaignStatus: draft.status
-    });
+    const registro = await CampanaV4.create(await campaignStorage.registrarCampaignId)({
+// justo después de CampanaV4.create(...)
+  clientId,
+  campaignId: draft.campaignId,
+  campaignUrn: draft.campaignUrn,
+  campaignGroupUrn: group.campaignGroupUrn,
+  customAudiences: [{ id: audience.segmentId, urn: audience.segmentUrn }],
+  estadoIndexacion: 'PENDIENTE',
+  tokenUsado: linkedinCreds.accessToken || null,
+  adAccountId: linkedinCreds.adAccountId || null,
+  version: 'V4',
+  isAdmin: String(clientId).trim().toUpperCase() === 'ADMIN'
+});
 
     res.status(201).json({
       success: true,
