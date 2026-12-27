@@ -1,42 +1,44 @@
 const mongoose = require('mongoose');
 
-const AudienciaSchema = new mongoose.Schema({
-  clientId: { type: String, required: true }, // 👈 Quitamos el index: true automático para que no colisione al arrancar
-  sessionId: { type: String, required: true },
-  
-  // Archivos
-  fileUrl: { type: String }, 
-  fileName: { type: String },
-  
-  // Datos de Configuración Automática
-  nombreDataset: { type: String },
-  parametrosConfig: { type: Object, default: {} },
-  
-  // Segmentación generada por IA o Automática
-  segmentacion: { type: Object, default: {} }, 
-  
-  // Control de estado general
-  estado: { type: String, default: 'PENDIENTE_CONFIRMACION' }, 
-  
-  // =========================================================
-  // ⚡ CAMPOS PARA EL RADAR Y ORQUESTACIÓN META V3.5
-  // =========================================================
-  metaCampaignId: { type: String, default: null },
-  campaignIdPendiente: { type: String, default: null },
-  customAudiencesPendientes: { type: Array, default: [] },
-  estadoIndexacion: { type: String, default: null },
-  tokenUsado: { type: String, default: null },
-  indexadoEn: { type: Date, default: null },
-  
-  // Objeto anidado meta
-  meta: { type: Object, default: {} },
+const AudienciaSchema = new mongoose.Schema(
+  {
+    clientId: { type: String, required: true }, // Sin index: true automático para evitar colisiones al arrancar
+    sessionId: { type: String, default: null },
 
-  createdAt: { type: Date, default: Date.now }
-}, 
-{
-  timestamps: true,
-  strict: false,       // 🚨 Salavavidas activo
-  autoIndex: false     // 🛑 Evita que Mongoose intente reconstruir índices en caliente y tire errores raros
-});
+    // Archivos (opcional si exportas CSV/JSON de respaldo)
+    fileUrl: { type: String, default: null },
+    fileName: { type: String, default: null },
 
-module.exports = mongoose.model('Audiencia', AudienciaSchema);
+    // Configuración de segmentación V4 (países, revenue, títulos, lock 72h)
+    nombreDataset: { type: String, default: null },
+    parametrosConfig: { type: Object, default: {} },
+    segmentacion: { type: Object, default: {} },
+
+    // Control de estado general
+    estado: { type: String, default: 'PENDIENTE_CONFIRMACION' },
+
+    // =========================================================
+    // ⚡ CAMPOS PARA EL RADAR Y ORQUESTACIÓN APOLLO + LINKEDIN V4
+    // =========================================================
+    campaignIdPendiente: { type: String, default: null },
+    customAudiencesPendientes: { type: Array, default: [] }, // [{ id: segmentId, urn: segmentUrn }]
+    estadoIndexacion: { type: String, default: null },       // PENDIENTE | LISTO_PARA_ACTIVAR | ERROR_INDEXACION
+    errorIndexacion: { type: String, default: null },
+    matchedCount: { type: Number, default: 0 },
+    tokenUsado: { type: String, default: null },
+    indexadoEn: { type: Date, default: null },
+
+    // Objetos anidados V4
+    apollo: { type: Object, default: {} },
+    linkedin: { type: Object, default: {} },
+
+    createdAt: { type: Date, default: Date.now }
+  },
+  {
+    timestamps: true,
+    strict: false,   // Salvavidas activo en Render
+    autoIndex: false // Evita reconstrucción de índices en caliente
+  }
+);
+
+module.exports = mongoose.models.Audiencia || mongoose.model('Audiencia', AudienciaSchema);
