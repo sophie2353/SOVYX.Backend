@@ -1,91 +1,97 @@
 /**
- * SODIE - Servicio de Almacenamiento y Control de Campañas (services/campaignStorageService.js)
- * Gestiona caché, persistencia en MongoDB y estados de indexación para el Radar de 4 horas.
+ * SODIE V4 - Servicio de Almacenamiento y Control de Campañas (services/campaignStorageService.js)
+ * Gestiona caché en memoria, persistencia en MongoDB y estados de indexación LinkedIn para el Radar de 4 horas.
  */
 
 const Client = require('../models/clients');
 const Audiencia = require('../models/Audiencia');
 
-// Almacenamiento temporal en memoria con TTL
 const activeCampaignsCache = new Map();
 
 /**
- * Guarda o actualiza el campaign_id enviado desde metaServices, 
- * registrando también las customAudiences y el estado de indexación PENDIENTE.
+ * Registra el campaignId / URNs de LinkedIn recién creados y deja la audiencia en PENDIENTE para el Radar 4H.
  */
-async function registrarCampaignId({ 
-  clientId, 
-  campaignId, 
-  customAudiences = [], 
-  estadoIndexacion = 'PENDIENTE', 
+async function registrarCampaignId({
+  clientId,
+  campaignId,
+  campaignUrn = null,
+  campaignGroupUrn = null,
+  customAudiences = [], // [{ id: segmentId, urn: segmentUrn }]
+  estadoIndexacion = 'PENDIENTE',
   tokenUsado = null,
-  version = 'V3.5', 
-  isAdmin = false 
+  adAccountId = null,
+  version = 'V4',
+  isAdmin = false
 }) {
   const cleanClientId = isAdmin ? 'ADMIN' : String(clientId).trim().toUpperCase();
   const key = `ID_CAMPAIGN_${cleanClientId}`;
   const now = Date.now();
   const expiresAt = now + (72 * 60 * 60 * 1000); // 72 horas de ciclo
 
+  const primarySegment = customAudiences[0] || {};
+  const linkedinData = {
+    provider: 'LINKEDIN',
+    lastCampaignId: campaignId,
+    campaignUrn,
+    campaignGroupUrn,
+    segmentId: primarySegment.id || null,
+    segmentUrn: primarySegment.urn || null,
+    adAccountId,
+    audienceStatus: 'BUILDING',
+    version,
+    campaignExpiresAt: new Date(expiresAt),
+    status: 'DRAFT'
+  };
+
   const campaignData = {
     key,
     clientId: cleanClientId,
     campaignId,
+    campaignUrn,
+    campaignGroupUrn,
     customAudiences,
     estadoIndexacion,
     tokenUsado,
+    adAccountId,
     version,
     createdAt: now,
     expiresAt
   };
 
-  // 1. Guardar en caché rápida de memoria
   activeCampaignsCache.set(key, campaignData);
 
-  // 2. Persistir en la base de datos
   try {
-    // Actualizamos el documento de Audiencia para que el radar lo barra fácilmente
+    // Mantiene los campos raíz que ya lee tu radar/dashboard + bloque linkedin V4
     await Audiencia.findOneAndUpdate(
       { clientId: cleanClientId },
-      { 
-        $set: { 
+      {
+        $set: {
           clientId: cleanClientId,
           campaignIdPendiente: campaignId,
           customAudiencesPendientes: customAudiences,
-          estadoIndexacion: estadoIndexacion,
-          tokenUsado: tokenUsado,
-          'meta.lastCampaignId': campaignId,
-          'meta.version': version,
-          'meta.campaignExpiresAt': new Date(expiresAt),
-          'meta.status': 'PAUSED'
-        } 
+          estadoIndexacion,
+          tokenUsado,
+          linkedin: linkedinData
+        }
       },
       { upsert: true, new: true }
     );
 
-    // ⚡ FIX: Guardamos SIEMPRE en Client (incluso si es Admin) para que sobreviva a los reinicios de Render
+    // Persiste siempre en Client (incluyendo ADMIN) para sobrevivir reinicios en Render
     await Client.findOneAndUpdate(
       { clientId: cleanClientId },
-      { 
-        $set: { 
-          'meta.lastCampaignId': campaignId,
-          'meta.version': version,
-          'meta.campaignExpiresAt': new Date(expiresAt),
-          'meta.status': 'PAUSED'
-        } 
-      },
+      { $set: { linkedin: linkedinData } },
       { upsert: true }
     );
-    
   } catch (err) {
-    console.error(`⚠️ Error al guardar campaign_id y metadatos en DB para ${key}:`, err.message);
+    console.error(`⚠️ Error al guardar campaign_id V4 en DB para ${key}:`, err.message);
   }
 
   return campaignData;
 }
 
 /**
- * Obtiene el campaign_id vigente verificando la expiración
+ * Obtiene el campaignId vigente (caché -> Client -> Audiencia fallback).
  */
 async function obtenerCampaignIdVigente(clientId, isAdmin = false) {
   const cleanClientId = isAdmin ? 'ADMIN' : String(clientId).trim().toUpperCase();
@@ -94,17 +100,17 @@ async function obtenerCampaignIdVigente(clientId, isAdmin = false) {
 
   let data = activeCampaignsCache.get(key);
 
-  // ⚡ FIX: Si no está en caché (ej. Render reinició el server), buscar en BD sin importar si es Admin
   if (!data) {
     const clientDoc = await Client.findOne({ clientId: cleanClientId });
-    if (clientDoc && clientDoc.meta?.lastCampaignId) {
-      const exp = new Date(clientDoc.meta.campaignExpiresAt).getTime();
+    if (clientDoc && clientDoc.linkedin?.lastCampaignId) {
+      const exp = new Date(clientDoc.linkedin.campaignExpiresAt).getTime();
       if (exp > now) {
         data = {
           key,
           clientId: cleanClientId,
-          campaignId: clientDoc.meta.lastCampaignId,
-          version: clientDoc.meta.version || 'V3.5',
+          campaignId: clientDoc.linkedin.lastCampaignId,
+          campaignUrn: clientDoc.linkedin.campaignUrn || null,
+          version: clientDoc.linkedin.version || 'V4',
           expiresAt: exp
         };
         activeCampaignsCache.set(key, data);
@@ -115,7 +121,7 @@ async function obtenerCampaignIdVigente(clientId, isAdmin = false) {
   if (data) {
     if (now >= data.expiresAt) {
       activeCampaignsCache.delete(key);
-      await Client.updateOne({ clientId: cleanClientId }, { $unset: { 'meta.lastCampaignId': 1 } });
+      await Client.updateOne({ clientId: cleanClientId }, { $unset: { 'linkedin.lastCampaignId': 1 } });
       return null;
     }
     return data.campaignId;
@@ -125,8 +131,7 @@ async function obtenerCampaignIdVigente(clientId, isAdmin = false) {
 }
 
 /**
- * Obtiene únicamente las campañas que siguen INACTIVAS / PENDIENTES de indexación
- * Usado exclusivamente por el Node-cron del radar.
+ * Obtiene únicamente las campañas que siguen PENDIENTES de indexación en LinkedIn.
  */
 async function obtenerCampanasInactivas() {
   try {
@@ -139,23 +144,31 @@ async function obtenerCampanasInactivas() {
 }
 
 /**
- * Marca la campaña/audiencia como LISTA (activa para el usuario) 
- * para sacarla del radar de consultas repetitivas a Meta.
+ * Marca la audiencia como LISTA cuando LinkedIn pasa el DMP Segment a READY.
  */
-async function marcarComoIndexada(clientId, campaignId) {
+async function marcarComoIndexada(clientId, campaignId, matchedCount = 0) {
   try {
     const cleanClientId = String(clientId).trim().toUpperCase();
-    
-    // ⚡ FIX: Eliminamos el borrado de la caché. La campaña DEBE seguir en memoria porque ya está lista.
 
-    // Actualizar en MongoDB cambiando el estado a LISTO_PARA_ACTIVAR
+    await Client.updateOne(
+      { clientId: cleanClientId },
+      {
+        $set: {
+          'linkedin.audienceStatus': 'READY',
+          'linkedin.matchedCount': matchedCount
+        }
+      }
+    );
+
     return await Audiencia.findOneAndUpdate(
       { clientId: cleanClientId, campaignIdPendiente: campaignId },
-      { 
-        $set: { 
+      {
+        $set: {
           estadoIndexacion: 'LISTO_PARA_ACTIVAR',
-          indexadoEn: new Date()
-        } 
+          indexadoEn: new Date(),
+          'linkedin.audienceStatus': 'READY',
+          'linkedin.matchedCount': matchedCount
+        }
       },
       { new: true }
     );
@@ -165,9 +178,34 @@ async function marcarComoIndexada(clientId, campaignId) {
   }
 }
 
+/**
+ * Saca del radar una audiencia si LinkedIn reporta error definitivo.
+ */
+async function marcarComoFallida(clientId, campaignId, motivo = 'FAILED') {
+  try {
+    const cleanClientId = String(clientId).trim().toUpperCase();
+
+    return await Audiencia.findOneAndUpdate(
+      { clientId: cleanClientId, campaignIdPendiente: campaignId },
+      {
+        $set: {
+          estadoIndexacion: 'ERROR_INDEXACION',
+          errorIndexacion: motivo,
+          'linkedin.audienceStatus': motivo
+        }
+      },
+      { new: true }
+    );
+  } catch (err) {
+    console.error(`⚠️ Error al marcar como fallida la campaña ${campaignId}:`, err.message);
+    return null;
+  }
+}
+
 module.exports = {
   registrarCampaignId,
   obtenerCampaignIdVigente,
   obtenerCampanasInactivas,
-  marcarComoIndexada
+  marcarComoIndexada,
+  marcarComoFallida
 };
