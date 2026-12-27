@@ -1,26 +1,10 @@
 /**
  * SODIE V4 - Radar de Verificación de Audiencias LinkedIn (Cada 4 Horas)
+ * Reutiliza sendPushNotification de routes/pushRoutes.js (ClientPush + VAPID saneado).
  */
-const mongoose = require('mongoose');
-const webpush = require('web-push');
 const campaignStorage = require('./campaignStorageService');
 const { getSegmentStatus } = require('../services/linkedinService');
-
-let vapidConfigured = false;
-function ensureVapid() {
-  if (vapidConfigured) return true;
-  if (!process.env.VAPID_PUBLIC_KEY || !process.env.VAPID_PRIVATE_KEY) {
-    console.warn('⚠️ [Radar 4H] Faltan VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY. Se omite el envío Push.');
-    return false;
-  }
-  webpush.setVapidDetails(
-    process.env.VAPID_SUBJECT || 'mailto:soporte@sodie.app',
-    process.env.VAPID_PUBLIC_KEY,
-    process.env.VAPID_PRIVATE_KEY
-  );
-  vapidConfigured = true;
-  return true;
-}
+const { sendPushNotification } = require('./webhook-client');
 
 const READY_STATUSES = new Set(['READY', 'ACTIVE']);
 const FAILED_STATUSES = new Set(['FAILED', 'ERROR', 'INVALID', 'CANCELLED', 'ARCHIVED']);
@@ -70,7 +54,10 @@ const audienceStatusService = {
           console.log(`   └─ Status: ${status}`);
           console.log(`   └─ Matched Count: ${matchedCount} perfiles`);
 
-          if (READY_STATUSES.has(status) || (matchedCount >= 300 && !FAILED_STATUSES.has(status) && status !== 'BUILDING')) {
+          if (
+            READY_STATUSES.has(status) ||
+            (matchedCount >= 300 && !FAILED_STATUSES.has(status) && status !== 'BUILDING')
+          ) {
             await this.enviarNotificacionPush({
               clientId,
               campaignId: campaignIdPendiente,
@@ -87,7 +74,7 @@ const audienceStatusService = {
           console.error(`💥 Error consultando LinkedIn para ${clientId}:`, innerError.message);
         }
 
-        // Throttling: pausa 30s SOLO si todavía queda otra campaña por consultar
+        // Throttling: pausa 30s solo si queda otra campaña por revisar
         if (i < pendientes.length - 1) {
           console.log('⏳ [Radar Throttling] Pausando 30 segundos antes de la siguiente consulta...');
           await new Promise((resolve) => setTimeout(resolve, 30000));
@@ -99,32 +86,13 @@ const audienceStatusService = {
   },
 
   async enviarNotificacionPush({ clientId, campaignId, alcance }) {
-    console.log(`🔔 [PUSH] Cliente: ${clientId} | Campaña: ${campaignId} | Matches LinkedIn: ${alcance}`);
-
-    if (!ensureVapid()) return;
-
-    // Ajusta 'Suscripcion' si tu webhook-client.js guarda las suscripciones bajo otro nombre de modelo
-    const SuscripcionModel = mongoose.models.Suscripcion;
-    if (!SuscripcionModel) {
-      console.warn('⚠️ [PUSH] Modelo Suscripcion no registrado todavía en Mongoose. Revisa webhook-client.js.');
-      return;
-    }
-
-    const userSub = await SuscripcionModel.findOne({ clientId });
-    if (!userSub || !userSub.subscription) {
-      console.warn(`⚠️ [PUSH] Sin suscripción activa para ${clientId}.`);
-      return;
-    }
-
-    const payload = JSON.stringify({
-      title: '🚀 ¡Audiencia SODIE V4 Lista!',
-      body: `LinkedIn indexó tu audiencia [${clientId}] (${alcance} perfiles B2B). Ya puedes activar tu campaña.`,
-      icon: '/assets/icon-sodie.png',
-      data: { clientId, campaignId }
-    });
-
-    await webpush.sendNotification(userSub.subscription, payload);
-    console.log(`✅ [PUSH ENVIADA] Notificación entregada a ${clientId}.`);
+    console.log(`🔔 [PUSH V4] Cliente: ${clientId} | Campaña: ${campaignId} | Matches LinkedIn: ${alcance}`);
+    return await sendPushNotification(
+      clientId,
+      '🚀 ¡Audiencia SODIE V4 Lista!',
+      `LinkedIn indexó tu audiencia [${clientId}] (${alcance} perfiles B2B). Ya puedes activar tu campaña.`,
+      { clientId, campaignId, alcance, type: 'AUDIENCE_READY_V4' }
+    );
   }
 };
 
