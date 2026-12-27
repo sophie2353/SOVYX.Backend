@@ -1,36 +1,62 @@
+// routes/cronRoutes.js
 const express = require('express');
 const router = express.Router();
+
+// Mantiene tu ruta real dentro de routes/.
+// Si moviste audienceStatusService.js a /services, cambia a '../services/audienceStatusService'
 const audienceStatusService = require('./audienceStatusService');
 
+let radarRunning = false;
+
 /* ==========================================================================
-   ENDPOINT DEL RADAR (Llamado externamente cada 4 horas)
+   ENDPOINT DEL RADAR V4 (Llamado externamente cada 4 horas)
+   GET /api/v1/cron/radar
    ========================================================================== */
 router.get('/api/v1/cron/radar', async (req, res) => {
   try {
-    // 1. Protección estricta: Solo un servicio con la clave correcta puede disparar esto
-    const authHeader = req.headers.authorization;
-    const cronSecret = process.env.CRON_SECRET || '';
+    const authHeader = req.headers.authorization || '';
+    const cronSecret = (process.env.CRON_SECRET || '').trim();
+
+    // Protección: si CRON_SECRET no existe en Render, bloquea en vez de aceptar "Bearer "
+    if (!cronSecret) {
+      console.error('🛑 [CRON V4] Falta la variable CRON_SECRET en Render.');
+      return res.status(500).json({ success: false, error: 'CRON_SECRET no configurado' });
+    }
 
     if (authHeader !== `Bearer ${cronSecret}`) {
-      console.warn('⚠️ [CRON] Intento de acceso no autorizado al Radar.');
+      console.warn('⚠️ [CRON V4] Intento de acceso no autorizado al Radar.');
       return res.status(401).json({ success: false, error: 'Unauthorized' });
     }
 
-    console.log('⏰ [CRON EXTERNO] Disparando Radar de Audiencias...');
+    if (radarRunning) {
+      console.log('⏭️ [CRON V4] El Radar ya está corriendo; se omite disparo duplicado.');
+      return res.status(200).json({
+        success: true,
+        skipped: true,
+        message: 'Radar ya en ejecución.'
+      });
+    }
 
-    // 2. Ejecutar la revisión asíncrona sin bloquear la respuesta
-    // Lo disparamos y le decimos al servicio externo "Ok, recibido" de inmediato
-    audienceStatusService.ejecutarChequeo().catch(err => {
-      console.error('💥 Error en la ejecución en segundo plano del Radar:', err.message);
+    radarRunning = true;
+    console.log('⏰ [CRON EXTERNO V4] Disparando Radar LinkedIn en segundo plano...');
+
+    audienceStatusService
+      .ejecutarChequeo()
+      .catch((err) => {
+        console.error('💥 [CRON V4] Error en ejecución del Radar:', err.message);
+      })
+      .finally(() => {
+        radarRunning = false;
+      });
+
+    return res.status(200).json({
+      success: true,
+      version: 'V4',
+      message: 'Radar LinkedIn V4 disparado correctamente en segundo plano.'
     });
-
-    return res.status(200).json({ 
-      success: true, 
-      message: 'Radar de audiencias disparado correctamente en segundo plano.' 
-    });
-
   } catch (err) {
-    console.error('💥 Error en el endpoint del cron:', err.message);
+    radarRunning = false;
+    console.error('💥 [CRON V4] Error en el endpoint:', err.message);
     return res.status(500).json({ success: false, error: err.message });
   }
 });
