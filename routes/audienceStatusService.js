@@ -5,6 +5,8 @@
 const campaignStorage = require('./campaignStorageService');
 const { getSegmentStatus } = require('../services/linkedinService');
 const { sendPushNotification } = require('./webhook-client');
+const { broadcastMetricUpdate } = require('./metricsRoutes');
+
 
 const READY_STATUSES = new Set(['READY', 'ACTIVE']);
 const FAILED_STATUSES = new Set(['FAILED', 'ERROR', 'INVALID', 'CANCELLED', 'ARCHIVED']);
@@ -63,7 +65,15 @@ const audienceStatusService = {
               campaignId: campaignIdPendiente,
               alcance: matchedCount > 0 ? matchedCount : '300+'
             });
+
             await campaignStorage.marcarComoIndexada(clientId, campaignIdPendiente, matchedCount);
+
+            broadcastMetricUpdate({
+              type: 'AUDIENCE_READY',
+              clientId,
+              campaignId: campaignIdPendiente,
+              matchedCount
+            });
           } else if (FAILED_STATUSES.has(status)) {
             console.error(`🛑 [Radar 4H V4] Audiencia ${targetSegmentId} falló (${status}). Se saca del radar.`);
             await campaignStorage.marcarComoFallida(clientId, campaignIdPendiente, status);
